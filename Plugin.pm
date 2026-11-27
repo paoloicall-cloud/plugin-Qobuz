@@ -459,9 +459,19 @@ sub _qobuzSearch {
 			push @$albums, _albumItem($client, $album);
 		}
 
+		# Missing artist pictures are looked up with one artist/get call per artist. Only do this for the artists of
+		# the page the browser asked for, not for all of the (up to 200) results.
+		my ($first, $last);
+		if ($type eq 'artists' && defined $params->{index} && $params->{quantity}) {
+			($first, $last) = ($params->{index}, $params->{index} + $params->{quantity} - 1);
+		}
+
 		my $artists = [];
+		my $i = 0;
 		for my $artist ( @{$searchResult->{artists}->{items} || []} ) {
-			push @$artists, _artistItem($client, $artist, 1);
+			my $inPage = !defined $first || ($i >= $first && $i <= $last);
+			push @$artists, _artistItem($client, $artist, 1, undef, !$inPage);
+			$i++;
 		}
 
 		my $tracks = [];
@@ -1731,7 +1741,7 @@ sub _albumItem {
 }
 
 sub _artistItem {
-	my ($client, $artist, $withIcon, $sorted) = @_;
+	my ($client, $artist, $withIcon, $sorted, $noLookup) = @_;
 
 	my $item = {
 		name  => $artist->{name},
@@ -1741,7 +1751,7 @@ sub _artistItem {
 		}],
 	};
 
-	$item->{image} = $artist->{picture} || getAPIHandler($client)->getArtistPicture($artist->{id}) || 'html/images/artists.png' if $withIcon;
+	$item->{image} = $artist->{picture} || getAPIHandler($client)->getArtistPicture($artist->{id}, $noLookup) || 'html/images/artists.png' if $withIcon;
 	$item->{textkey} = substr( Slim::Utils::Text::ignoreCaseArticles($item->{name}), 0, 1 ) if $sorted;
 
 	return $item;

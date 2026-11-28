@@ -1,0 +1,254 @@
+diff --git a/API.pm b/API.pm
+index 602d4ab..9e5ebee 100644
+--- a/API.pm
++++ b/API.pm
+@@ -134,30 +134,41 @@ sub search {
+ 
+ 	main::INFOLOG && $log->info('Search : ' . $search);
+ 
+-	my $key = uri_escape_utf8("search_${search}_${type}_") . ($args->{_dontPreCache} || 0);
++	# the page size is part of the key: callers can ask for fewer than QOBUZ_DEFAULT_LIMIT results
++	$args->{limit} ||= QOBUZ_DEFAULT_LIMIT;
++
++	my $key = uri_escape_utf8("search_${search}_${type}_") . ($args->{_dontPreCache} || 0) . '_' . $args->{limit};
+ 
+ 	if ( my $cached = $cache->get($key) ) {
+ 		$cb->($cached);
+ 		return;
+ 	}
+ 
+-	$args->{limit} ||= QOBUZ_DEFAULT_LIMIT;
+ 	$args->{_ttl}  ||= QOBUZ_EDITORIAL_EXPIRY;
+ 	$args->{query} ||= $search;
+ 	$args->{type}  ||= $type if $type && $type =~ /(?:albums|artists|tracks|playlists)/;
+ 
++	# Keep a single copy of the results: the processed one below, under $key. _get would otherwise cache the raw
++	# response a second time under its URL, which costs another serialization and database write of the whole
++	# response, and on a hit still needs the pre-caching work done again. The processed copy is the one we check
++	# first, is smaller (filtered, trimmed tracks and albums) and can be used as is.
++	$args->{_nocache} = 1;
++
+ 	$self->_get('catalog/search', sub {
+ 		my $results = shift;
+ 
+ 		if ( !$args->{_dontPreCache} ) {
+-			$self->_precacheArtistPictures($results->{artists}->{items}) if $results && $results->{artists};
++			# only remember the pictures we got: looking up the missing ones is left to the menu code, for the artists
++			# it actually shows (see Plugin::_qobuzSearch and getArtistPicture)
++			$self->_precacheArtistPictures($results->{artists}->{items}, 1) if $results && $results->{artists};
+ 
+ 			$results->{albums}->{items} = _precacheAlbum($results->{albums}->{items}) if $results->{albums};
+ 
+ 			$results->{tracks}->{items} = _precacheTracks($results->{tracks}->{items}) if $results->{tracks}->{items};
+ 		}
+ 
+-		$cache->set($key, $results, 300);
++		# same lifetime the raw response used to have in _get's cache - but don't keep errors around that long
++		$cache->set($key, $results, $args->{_ttl}) if $results && !($results->{status} && $results->{status} eq 'error');
+ 
+ 		$cb->($results);
+ 	}, $args);
+@@ -202,12 +213,13 @@ sub getLabel {
+ 	});
+ }
+ 
++# $noLookup: only return a cached picture, don't queue an artist/get lookup for a missing one
+ sub getArtistPicture {
+-	my ($self, $artistId) = @_;
++	my ($self, $artistId, $noLookup) = @_;
+ 
+ 	my $url = $cache->get('artistpicture_' . $artistId) || '';
+ 
+-	$self->_precacheArtistPictures([{ id => $artistId }]) unless $url;
++	$self->_precacheArtistPictures([{ id => $artistId }]) unless $url || $noLookup;
+ 
+ 	return $url;
+ }
+@@ -653,8 +665,10 @@ sub getCachedFileInfo {
+ 
+ my @artistsToLookUp;
+ my $artistLookup;
++# Remember the artists' pictures. Artists without a picture are looked up (one artist/get call each, in the
++# background) unless $noLookup is set.
+ sub _precacheArtistPictures {
+-	my ($self, $artists) = @_;
++	my ($self, $artists, $noLookup) = @_;
+ 
+ 	return unless $artists && ref $artists eq 'ARRAY';
+ 
+@@ -663,7 +677,7 @@ sub _precacheArtistPictures {
+ 		if ($artist->{picture}) {
+ 			$cache->set($key, $artist->{picture}, -1);
+ 		}
+-		elsif (!$cache->get($key)) {
++		elsif (!$noLookup && !$cache->get($key)) {
+ 			push @artistsToLookUp, $artist->{id};
+ 		}
+ 	}
+@@ -679,10 +693,27 @@ sub _lookupArtistPicture {
+ 	}
+ 	else {
+ 		$artistLookup = 1;
+-		$self->getArtist(sub { $self->_lookupArtistPicture() }, shift @artistsToLookUp);
++		$self->_getArtistPicture(sub { $self->_lookupArtistPicture() }, shift @artistsToLookUp);
+ 	}
+ }
+ 
++# Only fetch the artist's picture. getArtist asks for the artist with up to QOBUZ_DEFAULT_LIMIT albums and pre-caches
++# all of them, which is a lot of work (and a slow response) when all we want is the picture for a menu icon.
++sub _getArtistPicture {
++	my ($self, $cb, $artistId) = @_;
++
++	$self->_get('artist/get', sub {
++		my $results = shift;
++
++		my $pic = $results && $results->{image} && Plugins::Qobuz::API::Common->getImageFromImagesHash($results->{image});
++		$self->_precacheArtistPictures([ { id => $artistId, picture => $pic } ]) if $pic;
++
++		$cb->() if $cb;
++	}, {
++		artist_id => $artistId,
++	});
++}
++
+ sub _get {
+ 	my ( $self, $url, $cb, $params ) = @_;
+ 
+diff --git a/Plugin.pm b/Plugin.pm
+index b56b589..1110546 100644
+--- a/Plugin.pm
++++ b/Plugin.pm
+@@ -4,6 +4,7 @@ use strict;
+ use base qw(Slim::Plugin::OPMLBased);
+ 
+ use JSON::XS qw(decode_json encode_json);
++use List::Util ();
+ use Tie::RegexpHash;
+ use POSIX qw(strftime);
+ 
+@@ -22,6 +23,8 @@ use constant CAN_IMPORTER => (Slim::Utils::Versions->compareVersions($::VERSION,
+ use constant CAN_LMS_CAN_WEBLINK => (Slim::Utils::Versions->compareVersions($::VERSION, '9.0.0') >= 0 && Slim::Utils::Misc->can('canFollowWeblinks') ? 1 : 0);
+ use constant CLICOMMAND => 'qobuzquery';
+ use constant MAX_RECENT => 30;
++# smallest page of search results we ask Qobuz for (see _searchPage)
++use constant SEARCH_PAGE_SIZE => 50;
+ 
+ use constant ALBUM => '1';
+ use constant EP => '2';
+@@ -409,6 +412,37 @@ sub QobuzSearch {
+ 
+ 	$args ||= {};
+ 	$params->{search} ||= $args->{q};
++	my $type = lc($args->{type} || '');
++
++	_qobuzSearch($client, $cb, $params, $args, _searchPage($type, $params, $args));
++}
++
++# How many results to ask Qobuz for. We used to always ask for QOBUZ_DEFAULT_LIMIT (200) results per search type,
++# then decode, pre-cache and build menu items for all of them, even if the client only wanted to show a handful.
++# When the browser tells us which slice it needs (index/quantity, as XMLBrowser does for the last menu level),
++# only ask for that many results, rounded up to a multiple of SEARCH_PAGE_SIZE. The returned list always starts at
++# offset 0, so a longer page contains the shorter one: scrolling further asks for a larger page, and the item
++# indexes stay the same. Returns the limit and the number of items wanted, or nothing to keep the old behaviour
++# (searches across all types, play/add all, slices beyond QOBUZ_DEFAULT_LIMIT).
++# This includes the searches filtered by artist (the "Songs" and "Releases" items of an artist): results by other
++# artists are filtered out, and if that leaves fewer items than requested the search is repeated with a larger page
++# (see _qobuzSearch). The artist's songs used to cost ~1.9 s on a phone for 162 items when the client wanted 10.
++sub _searchPage {
++	my ($type, $params, $args) = @_;
++
++	return if !$type;
++	return unless defined $params->{index} && $params->{quantity};
++
++	my $wanted = $params->{index} + $params->{quantity};
++	my $limit  = SEARCH_PAGE_SIZE * int( ($wanted + SEARCH_PAGE_SIZE - 1) / SEARCH_PAGE_SIZE );
++
++	return if $limit >= Plugins::Qobuz::API::Common::QOBUZ_DEFAULT_LIMIT;
++	return ($limit, $wanted);
++}
++
++sub _qobuzSearch {
++	my ($client, $cb, $params, $args, $limit, $wanted) = @_;
++
+ 	my $type   = lc($args->{type} || '');
+ 	my $search = lc($params->{search});
+ 
+@@ -428,9 +462,19 @@ sub QobuzSearch {
+ 			push @$albums, _albumItem($client, $album);
+ 		}
+ 
++		# Missing artist pictures are looked up with one artist/get call per artist. Only do this for the artists of
++		# the page the browser asked for, not for all of the (up to 200) results.
++		my ($first, $last);
++		if ($type eq 'artists' && defined $params->{index} && $params->{quantity}) {
++			($first, $last) = ($params->{index}, $params->{index} + $params->{quantity} - 1);
++		}
++
+ 		my $artists = [];
++		my $i = 0;
+ 		for my $artist ( @{$searchResult->{artists}->{items} || []} ) {
+-			push @$artists, _artistItem($client, $artist, 1);
++			my $inPage = !defined $first || ($i >= $first && $i <= $last);
++			push @$artists, _artistItem($client, $artist, 1, undef, !$inPage);
++			$i++;
+ 		}
+ 
+ 		my $tracks = [];
+@@ -471,14 +515,37 @@ sub QobuzSearch {
+ 			image => 'html/images/playlists.png',
+ 		} if scalar @$playlists;
+ 
++		my $total;
+ 		if (scalar @$items == 1) {
+ 			$items = $items->[0]->{items};
++
++			if ($limit) {
++				my $available = ($searchResult->{$type} && $searchResult->{$type}->{total}) || 0;
++
++				# Some results are filtered out above (not streamable, AI generated, empty playlists): if we're left
++				# with fewer items than requested while Qobuz has more, try again with a larger page.
++				if (scalar @$items < $wanted && $available > $limit) {
++					my $larger = $limit * 2;
++					_qobuzSearch($client, $cb, $params, $args,
++						$larger < Plugins::Qobuz::API::Common::QOBUZ_DEFAULT_LIMIT ? ($larger, $wanted) : ());
++					return;
++				}
++
++				# Tell the browser how many items there are, so it can ask for the next page. Like before, we never
++				# list more than QOBUZ_DEFAULT_LIMIT results. While there are more results we can only estimate: take
++				# the maximum and subtract what was filtered out of this page. The estimate is never lower than the
++				# real number of items (so every requested slice is complete), and it is exact on the last page.
++				$total = $available > $limit
++					? List::Util::min($available, Plugins::Qobuz::API::Common::QOBUZ_DEFAULT_LIMIT) - ($limit - scalar @$items)
++					: scalar @$items;
++			}
+ 		}
+ 
+ 		$cb->( {
+-			items => $items
++			items => $items,
++			defined $total ? (total => $total) : (),
+ 		} );
+-	}, $search, $type);
++	}, $search, $type, $limit ? { limit => $limit } : undef);
+ }
+ 
+ sub browseArtistMenu {
+@@ -1677,7 +1744,7 @@ sub _albumItem {
+ }
+ 
+ sub _artistItem {
+-	my ($client, $artist, $withIcon, $sorted) = @_;
++	my ($client, $artist, $withIcon, $sorted, $noLookup) = @_;
+ 
+ 	my $item = {
+ 		name  => $artist->{name},
+@@ -1687,7 +1754,7 @@ sub _artistItem {
+ 		}],
+ 	};
+ 
+-	$item->{image} = $artist->{picture} || getAPIHandler($client)->getArtistPicture($artist->{id}) || 'html/images/artists.png' if $withIcon;
++	$item->{image} = $artist->{picture} || getAPIHandler($client)->getArtistPicture($artist->{id}, $noLookup) || 'html/images/artists.png' if $withIcon;
+ 	$item->{textkey} = substr( Slim::Utils::Text::ignoreCaseArticles($item->{name}), 0, 1 ) if $sorted;
+ 
+ 	return $item;

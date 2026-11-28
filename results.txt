@@ -1,0 +1,44 @@
+VERSION 3.7.4
+SCENARIO search: artists (8) | items 8 | Qobuz requests 1 (200@0) | artist/get 100 | network 6102.4 KB | cache 362 writes 6442.8 KB | cold median 712.57 ms (min 604.69, max 1115.25) | from cache median 0.58 ms
+SCENARIO search: albums (12) | items 12 | Qobuz requests 1 (200@0) | artist/get 0 | network 203.6 KB | cache 202 writes 466.7 KB | cold median 31.80 ms (min 26.67, max 62.99) | from cache median 2.68 ms
+SCENARIO search: tracks (25) | items 25 | Qobuz requests 1 (200@0) | artist/get 0 | network 295.2 KB | cache 202 writes 761.7 KB | cold median 48.62 ms (min 41.09, max 56.07) | from cache median 5.40 ms
+SCENARIO search: playlists (10) | items 10 | Qobuz requests 1 (200@0) | artist/get 0 | network 210.6 KB | cache 2 writes 428.2 KB | cold median 13.54 ms (min 12.96, max 25.57) | from cache median 2.58 ms
+SCENARIO artist songs (10) | items 10 | Qobuz requests 1 (200@0) | artist/get 0 | network 295.2 KB | cache 202 writes 761.7 KB | cold median 36.46 ms (min 34.64, max 50.00) | from cache median 2.99 ms
+SCENARIO tracks, second page (25-49) | items 25 | Qobuz requests 1 (200@0) | artist/get 0 | network 295.2 KB | cache 202 writes 761.7 KB | cold median 37.81 ms (min 35.95, max 44.18) | from cache median 4.11 ms
+SCROLL tracks in pages of 25 | full list 200 | seen 200 | duplicates 0 | missing 0 | out of place 0 | final count 200 | Qobuz requests 1
+SCROLL playlists in pages of 25 | full list 171 | seen 171 | duplicates 0 | missing 0 | out of place 0 | final count 171 | Qobuz requests 1
+SCROLL albums in pages of 12 | full list 200 | seen 200 | duplicates 0 | missing 0 | out of place 0 | final count 200 | Qobuz requests 1
+SCROLL tracks (artist) in pages of 10 | full list 120 | seen 120 | duplicates 0 | missing 0 | out of place 0 | final count 120 | Qobuz requests 1
+VERSION our PRs (#145 #146 #147)
+SCENARIO search: artists (8) | items 8 | Qobuz requests 1 (50@0) | artist/get 4 | network 8.4 KB | cache 34 writes 9.8 KB | cold median 0.89 ms (min 0.88, max 1.27) | from cache median 0.11 ms
+SCENARIO search: albums (12) | items 12 | Qobuz requests 1 (50@0) | artist/get 0 | network 50.5 KB | cache 51 writes 62.9 KB | cold median 4.46 ms (min 4.31, max 5.70) | from cache median 0.38 ms
+SCENARIO search: tracks (25) | items 25 | Qobuz requests 1 (50@0) | artist/get 0 | network 73.4 KB | cache 51 writes 112.2 KB | cold median 6.88 ms (min 6.78, max 8.30) | from cache median 0.87 ms
+SCENARIO search: playlists (10) | items 10 | Qobuz requests 1 (50@0) | artist/get 0 | network 52.1 KB | cache 1 writes 53.0 KB | cold median 2.54 ms (min 1.97, max 3.92) | from cache median 0.46 ms
+SCENARIO artist songs (10) | items 10 | Qobuz requests 1 (50@0) | artist/get 0 | network 73.4 KB | cache 51 writes 112.2 KB | cold median 6.70 ms (min 6.60, max 7.88) | from cache median 0.63 ms
+SCENARIO tracks, second page (25-49) | items 25 | Qobuz requests 1 (50@0) | artist/get 0 | network 73.4 KB | cache 51 writes 112.2 KB | cold median 6.96 ms (min 6.86, max 8.78) | from cache median 0.88 ms
+SCROLL tracks in pages of 25 | full list 200 | seen 200 | duplicates 0 | missing 0 | out of place 0 | final count 200 | Qobuz requests 4
+SCROLL playlists in pages of 25 | full list 171 | seen 171 | duplicates 0 | missing 0 | out of place 0 | final count 171 | Qobuz requests 4
+SCROLL albums in pages of 12 | full list 200 | seen 200 | duplicates 0 | missing 0 | out of place 0 | final count 200 | Qobuz requests 4
+SCROLL tracks (artist) in pages of 10 | full list 120 | seen 120 | duplicates 0 | missing 0 | out of place 0 | final count 120 | Qobuz requests 4
+VERSION exact limit + offset + refill with next page of the same size
+SCENARIO search: artists (8) | items 8 | Qobuz requests 1 (8@0) | artist/get 4 | network 1.6 KB | cache 13 writes 2.0 KB | cold median 0.30 ms (min 0.28, max 1.06) | from cache median 0.03 ms
+SCENARIO search: albums (12) | items 12 | Qobuz requests 1 (12@0) | artist/get 0 | network 12.1 KB | cache 13 writes 15.1 KB | cold median 1.12 ms (min 1.11, max 2.43) | from cache median 0.11 ms
+SCENARIO search: tracks (25) | items 25 | Qobuz requests 1 (25@0) | artist/get 0 | network 36.6 KB | cache 26 writes 56.1 KB | cold median 3.49 ms (min 3.42, max 5.96) | from cache median 0.44 ms
+SCENARIO search: playlists (10) | items 10 | Qobuz requests 2 (10@0 10@10) | artist/get 0 | network 20.9 KB | cache 2 writes 21.3 KB | cold median 1.11 ms (min 1.09, max 3.32) | from cache median 0.22 ms
+SCENARIO artist songs (10) | items 10 | Qobuz requests 2 (10@0 10@10) | artist/get 0 | network 29.4 KB | cache 22 writes 45.0 KB | cold median 2.76 ms (min 2.72, max 5.54) | from cache median 0.29 ms
+SCENARIO tracks, second page (25-49) | items 25 | Qobuz requests 1 (35@15) | artist/get 0 | network 51.5 KB | cache 36 writes 78.7 KB | cold median 4.77 ms (min 4.66, max 12.41) | from cache median 0.61 ms
+SCROLL tracks in pages of 25 | full list 200 | seen 200 | duplicates 0 | missing 0 | out of place 0 | final count 200 | Qobuz requests 8
+SCROLL playlists in pages of 25 | full list 171 | seen 195 | duplicates 24 | missing 0 | out of place 146 | final count 200 | Qobuz requests 15
+SCROLL albums in pages of 12 | full list 200 | seen 200 | duplicates 0 | missing 0 | out of place 0 | final count 200 | Qobuz requests 17
+SCROLL tracks (artist) in pages of 10 | full list 120 | seen 192 | duplicates 70 | missing 0 | out of place 100 | final count 200 | Qobuz requests 22
+VERSION exact limit + offset, no refill
+SCENARIO search: artists (8) | items 8 | Qobuz requests 1 (8@0) | artist/get 4 | network 1.6 KB | cache 13 writes 2.0 KB | cold median 0.37 ms (min 0.35, max 0.86) | from cache median 0.04 ms
+SCENARIO search: albums (12) | items 12 | Qobuz requests 1 (12@0) | artist/get 0 | network 12.1 KB | cache 13 writes 15.1 KB | cold median 1.42 ms (min 1.39, max 2.35) | from cache median 0.14 ms
+SCENARIO search: tracks (25) | items 25 | Qobuz requests 1 (25@0) | artist/get 0 | network 36.6 KB | cache 26 writes 56.1 KB | cold median 4.49 ms (min 4.30, max 6.91) | from cache median 0.57 ms
+SCENARIO search: playlists (10) | items 9 | Qobuz requests 1 (10@0) | artist/get 0 | network 10.3 KB | cache 1 writes 10.5 KB | cold median 0.71 ms (min 0.69, max 0.89) | from cache median 0.14 ms
+SCENARIO artist songs (10) | items 6 | Qobuz requests 1 (10@0) | artist/get 0 | network 14.6 KB | cache 11 writes 22.4 KB | cold median 1.78 ms (min 1.73, max 2.79) | from cache median 0.19 ms
+SCENARIO tracks, second page (25-49) | items 25 | Qobuz requests 1 (35@15) | artist/get 0 | network 51.5 KB | cache 36 writes 78.7 KB | cold median 6.14 ms (min 5.90, max 15.37) | from cache median 0.78 ms
+SCROLL tracks in pages of 25 | full list 200 | seen 200 | duplicates 0 | missing 0 | out of place 0 | final count 200 | Qobuz requests 8
+SCROLL playlists in pages of 25 | full list 171 | seen 161 | duplicates 0 | missing 10 | out of place 140 | final count 200 | Qobuz requests 8
+SCROLL albums in pages of 12 | full list 200 | seen 200 | duplicates 0 | missing 0 | out of place 0 | final count 200 | Qobuz requests 17
+SCROLL tracks (artist) in pages of 10 | full list 120 | seen 44 | duplicates 0 | missing 76 | out of place 38 | final count 200 | Qobuz requests 20

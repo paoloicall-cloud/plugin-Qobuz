@@ -1,0 +1,171 @@
+diff --git a/API.pm b/API.pm
+index 602d4ab..5de9fbc 100644
+--- a/API.pm
++++ b/API.pm
+@@ -134,30 +134,35 @@ sub search {
+ 
+ 	main::INFOLOG && $log->info('Search : ' . $search);
+ 
+-	my $key = uri_escape_utf8("search_${search}_${type}_") . ($args->{_dontPreCache} || 0);
++	$args->{limit}  = min($args->{limit} || QOBUZ_DEFAULT_LIMIT, QOBUZ_DEFAULT_LIMIT);
++	$args->{offset} ||= 0;
++
++	my $key = uri_escape_utf8("search_${search}_${type}_") . ($args->{_dontPreCache} || 0) . "_$args->{limit}_$args->{offset}";
+ 
+ 	if ( my $cached = $cache->get($key) ) {
+ 		$cb->($cached);
+ 		return;
+ 	}
+ 
+-	$args->{limit} ||= QOBUZ_DEFAULT_LIMIT;
+-	$args->{_ttl}  ||= QOBUZ_EDITORIAL_EXPIRY;
+ 	$args->{query} ||= $search;
+ 	$args->{type}  ||= $type if $type && $type =~ /(?:albums|artists|tracks|playlists)/;
+ 
++	# we cache the processed results below - no need to cache the raw response, too
++	$args->{_nocache} = 1;
++
+ 	$self->_get('catalog/search', sub {
+ 		my $results = shift;
+ 
+ 		if ( !$args->{_dontPreCache} ) {
+-			$self->_precacheArtistPictures($results->{artists}->{items}) if $results && $results->{artists};
++			# missing pictures are looked up by the menu code, for the artists shown
++			$self->_precacheArtistPictures($results->{artists}->{items}, 1) if $results && $results->{artists};
+ 
+ 			$results->{albums}->{items} = _precacheAlbum($results->{albums}->{items}) if $results->{albums};
+ 
+ 			$results->{tracks}->{items} = _precacheTracks($results->{tracks}->{items}) if $results->{tracks}->{items};
+ 		}
+ 
+-		$cache->set($key, $results, 300);
++		$cache->set($key, $results, 300) if $results && !($results->{status} && $results->{status} eq 'error');
+ 
+ 		$cb->($results);
+ 	}, $args);
+@@ -653,8 +658,9 @@ sub getCachedFileInfo {
+ 
+ my @artistsToLookUp;
+ my $artistLookup;
++# $noLookup: don't look up the missing pictures
+ sub _precacheArtistPictures {
+-	my ($self, $artists) = @_;
++	my ($self, $artists, $noLookup) = @_;
+ 
+ 	return unless $artists && ref $artists eq 'ARRAY';
+ 
+@@ -663,7 +669,7 @@ sub _precacheArtistPictures {
+ 		if ($artist->{picture}) {
+ 			$cache->set($key, $artist->{picture}, -1);
+ 		}
+-		elsif (!$cache->get($key)) {
++		elsif (!$noLookup && !$cache->get($key)) {
+ 			push @artistsToLookUp, $artist->{id};
+ 		}
+ 	}
+@@ -679,10 +685,26 @@ sub _lookupArtistPicture {
+ 	}
+ 	else {
+ 		$artistLookup = 1;
+-		$self->getArtist(sub { $self->_lookupArtistPicture() }, shift @artistsToLookUp);
++		$self->_getArtistPicture(sub { $self->_lookupArtistPicture() }, shift @artistsToLookUp);
+ 	}
+ }
+ 
++# getArtist would fetch and pre-cache up to 200 albums, too
++sub _getArtistPicture {
++	my ($self, $cb, $artistId) = @_;
++
++	$self->_get('artist/get', sub {
++		my $results = shift;
++
++		my $pic = $results && $results->{image} && Plugins::Qobuz::API::Common->getImageFromImagesHash($results->{image});
++		$self->_precacheArtistPictures([ { id => $artistId, picture => $pic } ]) if $pic;
++
++		$cb->() if $cb;
++	}, {
++		artist_id => $artistId,
++	});
++}
++
+ sub _get {
+ 	my ( $self, $url, $cb, $params ) = @_;
+ 
+diff --git a/Plugin.pm b/Plugin.pm
+index b56b589..c738000 100644
+--- a/Plugin.pm
++++ b/Plugin.pm
+@@ -4,6 +4,7 @@ use strict;
+ use base qw(Slim::Plugin::OPMLBased);
+ 
+ use JSON::XS qw(decode_json encode_json);
++use List::Util ();
+ use Tie::RegexpHash;
+ use POSIX qw(strftime);
+ 
+@@ -409,6 +410,25 @@ sub QobuzSearch {
+ 
+ 	$args ||= {};
+ 	$params->{search} ||= $args->{q};
++	my $type = lc($args->{type} || '');
++
++	# only ask Qobuz for the slice the client asks for
++	my $page;
++	my $max = Plugins::Qobuz::API::Common::QOBUZ_DEFAULT_LIMIT;
++	if ($type && defined $params->{index} && $params->{quantity} && $params->{index} < $max) {
++		$page = {
++			start  => $params->{index},
++			offset => $params->{index},
++			limit  => List::Util::min($params->{quantity}, $max - $params->{index}),
++		};
++	}
++
++	_qobuzSearch($client, $cb, $params, $args, $page);
++}
++
++sub _qobuzSearch {
++	my ($client, $cb, $params, $args, $page, $found) = @_;
++
+ 	my $type   = lc($args->{type} || '');
+ 	my $search = lc($params->{search});
+ 
+@@ -471,14 +491,33 @@ sub QobuzSearch {
+ 			image => 'html/images/playlists.png',
+ 		} if scalar @$playlists;
+ 
+-		if (scalar @$items == 1) {
+-			$items = $items->[0]->{items};
++		if ($page) {
++			$items = [ @{$found || []}, map { @{$_->{items}} } @$items ];
++
++			my $max   = Plugins::Qobuz::API::Common::QOBUZ_DEFAULT_LIMIT;
++			my $total = List::Util::min(($searchResult->{$type} && $searchResult->{$type}->{total}) || 0, $max);
++			my $next  = $page->{offset} + $page->{limit};
++
++			# some results were filtered out - get the next page of the same size
++			if (scalar @$items < $page->{limit} && $next < $total) {
++				_qobuzSearch($client, $cb, $params, $args, { %$page, offset => $next }, $items);
++				return;
++			}
++
++			splice @$items, $page->{limit} if scalar @$items > $page->{limit};
++
++			$cb->( {
++				items  => $items,
++				offset => $page->{start},
++				total  => $total,
++			} );
++			return;
+ 		}
+ 
+-		$cb->( {
+-			items => $items
+-		} );
+-	}, $search, $type);
++		$items = $items->[0]->{items} if scalar @$items == 1;
++
++		$cb->( { items => $items } );
++	}, $search, $type, $page ? { limit => $page->{limit}, offset => $page->{offset} } : undef);
+ }
+ 
+ sub browseArtistMenu {

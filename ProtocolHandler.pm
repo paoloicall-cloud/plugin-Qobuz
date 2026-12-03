@@ -474,6 +474,11 @@ sub _getStream {
 				my $streamUrl = shift;
 				$song->streamUrl($streamUrl);
 
+				my $done = sub {
+					$class->_keepUrlFresh($song, $id, $format, $gotFormat);
+					$successCb->(@_);
+				};
+
 				if ($formatId && $isMp3 && $format =~ /fla?c/i) {
 					# a .flac track played as mp3, see formatOverride
 					$song->pluginData(fallbackMp3 => 1);
@@ -481,7 +486,7 @@ sub _getStream {
 				}
 
 				if (CAN_FLAC_SEEK && $format =~ /fla?c/i && !$isMp3 && $streamUrl && !ref $streamUrl) {
-					$class->_readFlacHeader($song, $successCb, sub {
+					$class->_readFlacHeader($song, $done, sub {
 						my $error = shift;
 
 						# don't keep the broken link: next time Qobuz is asked for a new one
@@ -502,7 +507,7 @@ sub _getStream {
 					});
 				}
 				else {
-					$successCb->();
+					$done->();
 				}
 			}, $id, $format, $song->master, $formatId);
 			return;
@@ -510,6 +515,55 @@ sub _getStream {
 
 		$errorCb->('Failed to get next track', 'Qobuz');
 	}, $id, $format, undef, undef, $formatId);
+}
+
+# The signed CDN link of a track ends after one hour ("etsp", then "410 Gone"), and Lyrion uses it again to seek.
+# While the track is playing or streaming, a new link (same Qobuz format) is asked for before the old one ends.
+our $URL_REFRESH = 300;
+our $URL_RETRY   = 60;
+
+sub _urlExpiry {
+	my ($url) = @_;
+	my ($etsp) = ($url // '') =~ /[?&]etsp=(\d+)/;
+	return $etsp;
+}
+
+sub _keepUrlFresh {
+	my ($class, $song, $id, $format, $formatId, $at) = @_;
+
+	Slim::Utils::Timers::killTimers($song, \&_refreshUrl);
+
+	unless ($at) {
+		my $expiry = _urlExpiry($song->streamUrl) || return;
+		$at = $expiry - $URL_REFRESH;
+		$at = Time::HiRes::time() + $URL_RETRY if $at < Time::HiRes::time() + $URL_RETRY;
+	}
+
+	Slim::Utils::Timers::setTimer($song, $at, \&_refreshUrl, $class, $id, $format, $formatId);
+}
+
+sub _refreshUrl {
+	my ($song, $class, $id, $format, $formatId) = @_;
+
+	my $client = $song->master || return;
+	return unless grep { $_ && $_ == $song } ($client->playingSong, $client->streamingSong);
+
+	# the link in the cache is the old one
+	$cache->remove("trackUrl_${id}_$formatId") if $formatId;
+
+	Plugins::Qobuz::Plugin::getAPIHandler($client)->getFileUrl(sub {
+		my $url = shift;
+
+		if ($url && !ref $url && $url ne ($song->streamUrl // '')) {
+			main::INFOLOG && $log->is_info && $log->info("Track $id: new link, the old one ends at " . (_urlExpiry($song->streamUrl) // '?'));
+			$song->streamUrl($url);
+			$class->_keepUrlFresh($song, $id, $format, $formatId);
+		}
+		else {
+			$log->warn("Track $id: no new link from Qobuz, trying again in $URL_RETRY s");
+			$class->_keepUrlFresh($song, $id, $format, $formatId, Time::HiRes::time() + $URL_RETRY);
+		}
+	}, $id, $format, $client, $formatId);
 }
 
 # Read the FLAC header of the stream: calls $successCb once the header has been read, $failCb->($error) when it

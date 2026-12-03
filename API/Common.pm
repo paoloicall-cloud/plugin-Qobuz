@@ -252,7 +252,10 @@ sub precacheTrack {
 		performers => $track->{performers} || '',
 		cover    => $album->{image},
 		duration => $track->{duration} || 0,
-		year     => $album->{year} || substr($album->{release_date_stream},0,4) || 0,
+		# best quality Qobuz has for the track (bits, kHz) - see Manage::trackDetails
+		maxBitDepth   => $track->{maximum_bit_depth},
+		maxSampleRate => $track->{maximum_sampling_rate},
+		year    => $album->{year} || substr($album->{release_date_stream},0,4) || 0,
 		goodies  => $album->{goodies},
 		version  => $track->{version},
 		work     => $track->{work},

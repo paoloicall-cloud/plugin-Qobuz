@@ -134,30 +134,42 @@ sub search {
 
 	main::INFOLOG && $log->info('Search : ' . $search);
 
-	my $key = uri_escape_utf8("search_${search}_${type}_") . ($args->{_dontPreCache} || 0);
+	$args->{limit} = min($args->{limit} || QOBUZ_DEFAULT_LIMIT, QOBUZ_LIMIT);
+
+	# every page of results is cached on its own
+	my $key = uri_escape_utf8("search_${search}_${type}_") . join('_', $args->{_dontPreCache} || 0, $args->{limit}, $args->{offset} || 0);
 
 	if ( my $cached = $cache->get($key) ) {
 		$cb->($cached);
 		return;
 	}
 
-	$args->{limit} ||= QOBUZ_DEFAULT_LIMIT;
 	$args->{_ttl}  ||= QOBUZ_EDITORIAL_EXPIRY;
 	$args->{query} ||= $search;
 	$args->{type}  ||= $type if $type && $type =~ /(?:albums|artists|tracks|playlists)/;
 
+	# Keep a single copy of the results: the processed one below, under $key. _get would otherwise cache the raw
+	# response a second time under its URL, which costs another serialization and database write of the whole
+	# response, and on a hit still needs the pre-caching work done again. The processed copy is the one we check
+	# first, is smaller (filtered, trimmed tracks and albums) and can be used as is.
+	$args->{_nocache} = 1;
+
 	$self->_get('catalog/search', sub {
 		my $results = shift;
 
-		if ( !$args->{_dontPreCache} ) {
-			$self->_precacheArtistPictures($results->{artists}->{items}) if $results && $results->{artists};
+		# a failed request must not end up in the cache as an empty page
+		if ( $results && !$args->{_dontPreCache} ) {
+			# only remember the pictures we got: looking up the missing ones is left to the menu code, for the artists
+			# it actually shows (see Plugin::_searchResultItem and getArtistPicture)
+			$self->_precacheArtistPictures($results->{artists}->{items}, 1) if $results->{artists};
 
 			$results->{albums}->{items} = _precacheAlbum($results->{albums}->{items}) if $results->{albums};
 
 			$results->{tracks}->{items} = _precacheTracks($results->{tracks}->{items}) if $results->{tracks}->{items};
 		}
 
-		$cache->set($key, $results, 300);
+		# same lifetime the raw response used to have in _get's cache - but don't keep errors around that long
+		$cache->set($key, $results, $args->{_ttl}) if $results && !($results->{status} && $results->{status} eq 'error');
 
 		$cb->($results);
 	}, $args);
@@ -202,12 +214,13 @@ sub getLabel {
 	});
 }
 
+# $noLookup: only return a cached picture, don't queue an artist/get lookup for a missing one
 sub getArtistPicture {
-	my ($self, $artistId) = @_;
+	my ($self, $artistId, $noLookup) = @_;
 
 	my $url = $cache->get('artistpicture_' . $artistId) || '';
 
-	$self->_precacheArtistPictures([{ id => $artistId }]) unless $url;
+	$self->_precacheArtistPictures([{ id => $artistId }]) unless $url || $noLookup;
 
 	return $url;
 }
@@ -416,6 +429,7 @@ sub createFavorite {
 	my $params = {
 		_user_cache => 1,
 		_nocache => 1,
+		_errorDetails => 1,
 	};
 	foreach (keys %$args) {
 		$params->{$_} = $args->{$_};
@@ -437,6 +451,7 @@ sub deleteFavorite {
 	my $params = {
 		_user_cache => 1,
 		_nocache => 1,
+		_errorDetails => 1,
 	};
 	foreach (keys %$args) {
 		$params->{$_} = $args->{$_};
@@ -453,7 +468,7 @@ sub deleteFavorite {
 }
 
 sub getUserPlaylists {
-	my ($self, $cb, $user, $limit) = @_;
+	my ($self, $cb, $user, $limit, $extraArgs) = @_;
 
 	my $sortPlaylists = $prefs->get('sortPlaylists') || 0;
 
@@ -473,6 +488,7 @@ sub getUserPlaylists {
 		_ttl     => QOBUZ_USER_DATA_EXPIRY,
 		_user_cache => 1,
 		_use_token => 1,
+		%{ $extraArgs || {} },
 	});
 }
 
@@ -504,7 +520,13 @@ sub getPlaylistTracks {
 		$tracks->{tracks}->{items} = _precacheTracks($tracks->{tracks}->{items});
 
 		$cb->($tracks);
-	},{
+	}, _playlistTracksParams($playlistId));
+}
+
+sub _playlistTracksParams {
+	my ($playlistId) = @_;
+
+	return {
 		playlist_id => $playlistId,
 		extra       => 'tracks',
 		limit       => QOBUZ_USERDATA_LIMIT,
@@ -513,7 +535,251 @@ sub getPlaylistTracks {
 		_limitKey   => 'tracks',
 		_ttl        => QOBUZ_USER_DATA_EXPIRY,
 		_use_token  => 1,
+	};
+}
+
+# --- Managing the user's playlists ------------------------------------------------------------------------
+#
+# Calls documented by Qobuz (and used the same way by other Qobuz clients): playlist/create, playlist/update,
+# playlist/delete, playlist/addTracks, playlist/deleteTracks, playlist/updateTracksPosition, playlist/subscribe,
+# playlist/unsubscribe. Like favorite/create they are sent as GET requests with the user's token.
+#
+# Every callback gets the decoded response of Qobuz, or { status => 'error', code => ..., message => ... }.
+
+# playlist/addTracks is called with at most this many track ids at a time (keeps the URL short)
+use constant PLAYLIST_ADD_BATCH => 50;
+
+# The playlist as Qobuz has it, with all tracks (even those not streamable) and their playlist_track_id (needed
+# to remove or move tracks). Never cached: used right before and after changes.
+sub getPlaylist {
+	my ($self, $cb, $playlistId) = @_;
+
+	my $params = _playlistTracksParams($playlistId);
+	delete $params->{_ttl};
+	$params->{_nocache} = 1;
+	$params->{_errorDetails} = 1;
+
+	$self->_pagingGet('playlist/get', sub {
+		my $playlist = shift;
+		$cb->($playlist && ref $playlist eq 'HASH' && $playlist->{id} ? $playlist : _error($playlist));
+	}, $params);
+}
+
+sub createPlaylist {
+	my ($self, $cb, $args) = @_;
+
+	$self->_write('playlist/create', sub {
+		my $result = shift;
+		$self->_playlistChanged();
+		$cb->($result);
+	}, {
+		name => $args->{name},
+		_playlistFlags($args),
 	});
+}
+
+sub updatePlaylist {
+	my ($self, $cb, $args) = @_;
+
+	$self->_write('playlist/update', sub {
+		my $result = shift;
+		$self->_playlistChanged($args->{playlist_id});
+		$cb->($result);
+	}, {
+		playlist_id => $args->{playlist_id},
+		(defined $args->{name} ? (name => $args->{name}) : ()),
+		_playlistFlags($args),
+	});
+}
+
+sub deletePlaylist {
+	my ($self, $cb, $playlistId) = @_;
+
+	$self->_write('playlist/delete', sub {
+		my $result = shift;
+		$self->_playlistChanged($playlistId);
+		$cb->($result);
+	}, {
+		playlist_id => $playlistId,
+	});
+}
+
+# $trackIds: array of Qobuz track ids. Unless $allowDuplicates, Qobuz skips tracks already in the playlist.
+sub addPlaylistTracks {
+	my ($self, $cb, $playlistId, $trackIds, $allowDuplicates) = @_;
+
+	return $cb->(_error(undef, 'no tracks')) unless $trackIds && @$trackIds;
+
+	# With no_duplicate=true Qobuz refuses the whole request ("409 Conflict") as soon as one of the tracks is in the
+	# playlist already (measured on 2026-12-02): leave out those tracks first, and the repeated ones.
+	if (!$allowDuplicates) {
+		return $self->getPlaylist(sub {
+			my $playlist = shift;
+			return $cb->($playlist) if ($playlist->{status} || '') eq 'error';
+
+			my %seen = map { ($_->{id} => 1) } @{ $playlist->{tracks}->{items} || [] };
+			my @new = grep { !$seen{$_}++ } @$trackIds;
+
+			# nothing new: the playlist as it is
+			return $cb->($playlist) unless @new;
+
+			$self->_addPlaylistTracks($cb, $playlistId, \@new, 0);
+		}, $playlistId);
+	}
+
+	$self->_addPlaylistTracks($cb, $playlistId, $trackIds, 1);
+}
+
+sub _addPlaylistTracks {
+	my ($self, $cb, $playlistId, $trackIds, $allowDuplicates) = @_;
+
+	my @ids = @$trackIds;
+	my @batches;
+	push @batches, [ splice @ids, 0, PLAYLIST_ADD_BATCH ] while @ids;
+
+	my $addBatch;
+	$addBatch = sub {
+		my $batch = shift @batches;
+
+		$self->_write('playlist/addTracks', sub {
+			my $result = shift;
+
+			# "409 Conflict" (no_duplicate): a track was added meanwhile, by someone else - nothing of this batch was
+			# added, which is not an error
+			my $nothingAdded = !$allowDuplicates && ($result->{status} || '') eq 'error'
+				&& (($result->{code} || 0) == 409 || ($result->{message} || '') =~ /^409\b/);
+
+			if (@batches && ($result->{id} || $nothingAdded)) {
+				return $addBatch->();
+			}
+
+			undef $addBatch;
+			$self->_playlistChanged($playlistId);
+
+			# the playlist as it is now, when the last answer doesn't say
+			return $self->getPlaylist($cb, $playlistId) if $nothingAdded;
+
+			$cb->($result);
+		}, {
+			playlist_id  => $playlistId,
+			track_ids    => join(',', @$batch),
+			no_duplicate => $allowDuplicates ? 'false' : 'true',
+		});
+	};
+
+	$addBatch->();
+}
+
+# $playlistTrackIds: the playlist_track_id of the entries (not the track ids - see getPlaylist)
+sub deletePlaylistTracks {
+	my ($self, $cb, $playlistId, $playlistTrackIds) = @_;
+
+	return $cb->(_error(undef, 'no tracks')) unless $playlistTrackIds && @$playlistTrackIds;
+
+	$self->_write('playlist/deleteTracks', sub {
+		my $result = shift;
+		$self->_playlistChanged($playlistId);
+		$cb->($result);
+	}, {
+		playlist_id        => $playlistId,
+		playlist_track_ids => join(',', @$playlistTrackIds),
+	});
+}
+
+# Move the entries $playlistTrackIds so that they come before the entry now at position $insertBefore
+# (counted from 0; see Manage.pm for how the position is computed).
+sub movePlaylistTracks {
+	my ($self, $cb, $playlistId, $playlistTrackIds, $insertBefore) = @_;
+
+	return $cb->(_error(undef, 'no tracks')) unless $playlistTrackIds && @$playlistTrackIds;
+
+	$self->_write('playlist/updateTracksPosition', sub {
+		my $result = shift;
+		$self->_playlistChanged($playlistId);
+		$cb->($result);
+	}, {
+		playlist_id        => $playlistId,
+		playlist_track_ids => join(',', @$playlistTrackIds),
+		insert_before      => $insertBefore,
+	});
+}
+
+sub subscribePlaylist {
+	my ($self, $cb, $playlistId) = @_;
+
+	$self->_write('playlist/subscribe', sub {
+		my $result = shift;
+		$self->_playlistChanged();
+		$cb->($result);
+	}, { playlist_id => $playlistId });
+}
+
+sub unsubscribePlaylist {
+	my ($self, $cb, $playlistId) = @_;
+
+	$self->_write('playlist/unsubscribe', sub {
+		my $result = shift;
+		$self->_playlistChanged();
+		$cb->($result);
+	}, { playlist_id => $playlistId });
+}
+
+# description, is_public and is_collaborative are only sent when given; the flags as true/false
+sub _playlistFlags {
+	my ($args) = @_;
+
+	my %flags;
+	$flags{description} = $args->{description} if defined $args->{description};
+
+	foreach (qw(is_public is_collaborative)) {
+		next unless defined $args->{$_} && $args->{$_} ne '';
+		$flags{$_} = $args->{$_} ? 'true' : 'false';
+	}
+
+	return %flags;
+}
+
+# forget the cached list of the user's playlists, and the cached tracks of a changed playlist
+sub _playlistChanged {
+	my ($self, $playlistId) = @_;
+
+	$self->getUserPlaylists(sub {}, undef, undef, { _cacheAction => QOBUZ_DELETE_CACHE });
+
+	return unless $playlistId;
+
+	# the same requests as getPlaylistTracks': the first page and, for long playlists, the others
+	for (my $offset = 0; $offset < QOBUZ_USERDATA_LIMIT; $offset += QOBUZ_LIMIT) {
+		my $params = _playlistTracksParams($playlistId);
+		$params->{limit} = QOBUZ_LIMIT;
+		$params->{offset} = $offset if $offset;
+		$params->{_cacheAction} = QOBUZ_DELETE_CACHE;
+		$self->_get('playlist/get', sub {}, $params);
+	}
+}
+
+sub _write {
+	my ($self, $url, $cb, $params) = @_;
+
+	$params ||= {};
+	$params->{_nocache}      = 1;
+	$params->{_use_token}    = 1;
+	$params->{_errorDetails} = 1;
+
+	$self->_get($url, sub {
+		my $result = shift;
+		$cb->($result && ref $result eq 'HASH' ? $result : _error($result));
+	}, $params);
+}
+
+sub _error {
+	my ($result, $message) = @_;
+
+	return $result if $result && ref $result eq 'HASH' && ($result->{status} || '') eq 'error';
+
+	return {
+		status  => 'error',
+		message => $message || 'no response from Qobuz (no valid user session, or network error)',
+	};
 }
 
 sub getTags {
@@ -570,8 +836,10 @@ sub getTrackInfo {
 	});
 }
 
+# $formatId (optional): ask for exactly this Qobuz format (27, 7, 6 or 5) instead of the one from the settings,
+# eg. to try a lower quality when the CDN delivers a broken file (see ProtocolHandler::getNextTrack)
 sub getFileUrl {
-	my ($self, $cb, $trackId, $format, $client) = @_;
+	my ($self, $cb, $trackId, $format, $client, $formatId) = @_;
 
 	my $maxSupportedSamplerate = min(map {
 		$_->maxSupportedSamplerate
@@ -579,11 +847,11 @@ sub getFileUrl {
 		$_->maxSupportedSamplerate
 	} $client->syncGroupActiveMembers);
 
-	$self->getFileInfo($cb, $trackId, $format, 'url', $maxSupportedSamplerate);
+	$self->getFileInfo($cb, $trackId, $format, 'url', $maxSupportedSamplerate, $formatId);
 }
 
 sub getFileInfo {
-	my ($self, $cb, $trackId, $format, $urlOnly, $maxSupportedSamplerate) = @_;
+	my ($self, $cb, $trackId, $format, $urlOnly, $maxSupportedSamplerate, $formatId) = @_;
 
 	$cb->() unless $trackId;
 
@@ -591,9 +859,12 @@ sub getFileInfo {
 		$trackId = $cache->get("trackId_$trackId");
 	}
 
-	my $preferredFormat;
+	my $preferredFormat = $formatId;
 
-	if ($format =~ /fl.c/i) {
+	if ($preferredFormat) {
+		# the caller knows which format it wants
+	}
+	elsif ($format =~ /fl.c/i) {
 		$preferredFormat = $prefs->get('preferredFormat');
 		if ($preferredFormat < QOBUZ_STREAMING_FLAC_HIRES || ($maxSupportedSamplerate && $maxSupportedSamplerate < 48_000)) {
 			$preferredFormat = QOBUZ_STREAMING_FLAC;
@@ -653,8 +924,10 @@ sub getCachedFileInfo {
 
 my @artistsToLookUp;
 my $artistLookup;
+# Remember the artists' pictures. Artists without a picture are looked up (one artist/get call each, in the
+# background) unless $noLookup is set.
 sub _precacheArtistPictures {
-	my ($self, $artists) = @_;
+	my ($self, $artists, $noLookup) = @_;
 
 	return unless $artists && ref $artists eq 'ARRAY';
 
@@ -663,7 +936,7 @@ sub _precacheArtistPictures {
 		if ($artist->{picture}) {
 			$cache->set($key, $artist->{picture}, -1);
 		}
-		elsif (!$cache->get($key)) {
+		elsif (!$noLookup && !$cache->get($key)) {
 			push @artistsToLookUp, $artist->{id};
 		}
 	}
@@ -679,8 +952,25 @@ sub _lookupArtistPicture {
 	}
 	else {
 		$artistLookup = 1;
-		$self->getArtist(sub { $self->_lookupArtistPicture() }, shift @artistsToLookUp);
+		$self->_getArtistPicture(sub { $self->_lookupArtistPicture() }, shift @artistsToLookUp);
 	}
+}
+
+# Only fetch the artist's picture. getArtist asks for the artist with up to QOBUZ_DEFAULT_LIMIT albums and pre-caches
+# all of them, which is a lot of work (and a slow response) when all we want is the picture for a menu icon.
+sub _getArtistPicture {
+	my ($self, $cb, $artistId) = @_;
+
+	$self->_get('artist/get', sub {
+		my $results = shift;
+
+		my $pic = $results && $results->{image} && Plugins::Qobuz::API::Common->getImageFromImagesHash($results->{image});
+		$self->_precacheArtistPictures([ { id => $artistId, picture => $pic } ]) if $pic;
+
+		$cb->() if $cb;
+	}, {
+		artist_id => $artistId,
+	});
 }
 
 sub _get {
@@ -784,10 +1074,20 @@ sub _get {
 			$cb->($result);
 		},
 		sub {
-			my ($http, $error) = @_;
+			my ($http, $error, $response) = @_;
 
 			$log->warn("Error: $error");
 			main::DEBUGLOG && $log->is_debug && $log->debug(Data::Dump::dump($http));
+
+			# write calls want to know why Qobuz refused: its error responses come with a JSON body
+			# like { "status": "error", "code": 400, "message": "..." }
+			if ($params->{_errorDetails}) {
+				my $result = $response ? eval { decode_json($response->content) } : undef;
+				$result = {} unless $result && ref $result eq 'HASH';
+				$result->{message} ||= $error;
+				$result->{status} = 'error';
+				return $cb->($result);
+			}
 
 			$cb->();
 		},

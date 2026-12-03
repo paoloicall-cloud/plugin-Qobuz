@@ -7,6 +7,7 @@ use base qw(Slim::Player::Protocols::HTTPS);
 use Scalar::Util qw(blessed);
 use Text::Unidecode;
 
+use Slim::Utils::Errno;
 use Slim::Utils::Log;
 use Slim::Utils::Misc;
 use Slim::Utils::Prefs;
@@ -69,6 +70,17 @@ sub getSeekData {
 		$song->bitrate(MP3_BITRATE);
 	}
 
+	# FLAC: from the seek table of the header read in getNextTrack, not from the average bitrate
+	my $flac = $type ne 'mp3' && !$song->pluginData('fallbackMp3') && $song->pluginData('flacSeek');
+	if ($flac) {
+		my $seekdata = _flacSeekData($flac, $newtime) || (CAN_FLAC_SEEK ? $class->SUPER::getSeekData(@_) : undef);
+		if ($seekdata) {
+			# the exact frame is picked while streaming (sysread)
+			$seekdata->{flacTarget} = int($newtime * $flac->{rate});
+			return $seekdata;
+		}
+	}
+
 	return $class->SUPER::getSeekData(@_) if CAN_FLAC_SEEK;
 
 	my $bitrate = $song->bitrate();
@@ -79,6 +91,286 @@ sub getSeekData {
 		sourceStreamOffset => ( $bitrate * $newtime ) / 8,
 		timeOffset         => $newtime,
 	};
+}
+
+# --- Seeking inside a FLAC track
+#
+# Lyrion seeks in a remote FLAC at "average bitrate x time" bytes, so the audio starts far from the asked time
+# (eg. 150 s gave audio from 193 s in a track with a quiet intro) while the asked time is shown. Qobuz files have a
+# SEEKTABLE: a seek starts at the last seek point before the asked time, then sysread drops whole frames up to the
+# one holding the asked sample and sets the time shown to where the audio really starts. Frames are never changed.
+
+# Parse the metadata of a FLAC stream: { rate, channels, bps, total, minBlock, maxBlock, streaminfo, audioOffset,
+# points => [[sample, offset], ...] }, or undef when the metadata is not all in $data.
+sub _flacSeekInfo {
+	my ($data) = @_;
+
+	return unless defined $data && length($data) >= 42 && substr($data, 0, 4) eq 'fLaC';
+
+	my $pos = 4;
+	my (%info, @points);
+
+	while (1) {
+		return if $pos + 4 > length $data;
+		my $head = ord(substr($data, $pos, 1));
+		my $len = unpack('N', "\0" . substr($data, $pos + 1, 3));
+		return if $pos + 4 + $len > length $data;
+		my $block = substr($data, $pos + 4, $len);
+
+		if (($head & 0x7f) == 0 && $len >= 34) {
+			@info{qw(minBlock maxBlock)} = unpack('nn', $block);
+			# 20 bits sample rate, 3 bits channels - 1, 5 bits bits per sample - 1, 36 bits total samples
+			my ($hi, $lo) = unpack('NN', substr($block, 10, 8));
+			$info{rate}       = $hi >> 12;
+			$info{channels}   = (($hi >> 9) & 0x07) + 1;
+			$info{bps}        = (($hi >> 4) & 0x1f) + 1;
+			$info{total}      = ($hi & 0x0f) * 4294967296 + $lo;
+			$info{streaminfo} = substr($block, 0, 34);
+		}
+		elsif (($head & 0x7f) == 3) {
+			for (my $k = 0; $k + 18 <= $len; $k += 18) {
+				my ($sh, $sl, $oh, $ol) = unpack('NNNN', substr($block, $k, 16));
+				next if $sh == 0xffffffff && $sl == 0xffffffff;    # placeholder point
+				push @points, [ $sh * 4294967296 + $sl, $oh * 4294967296 + $ol ];
+			}
+		}
+
+		$pos += 4 + $len;
+		last if $head & 0x80;
+	}
+
+	return unless $info{rate};
+
+	$info{audioOffset} = $pos;
+	$info{points} = [ sort { $a->[0] <=> $b->[0] } @points ];
+
+	return \%info;
+}
+
+# The seek data for $newtime from the seek table: the last seek point at or before it, undef without a usable point.
+sub _flacSeekData {
+	my ($info, $newtime) = @_;
+
+	my $target = int($newtime * $info->{rate});
+	return if $info->{total} && $target >= $info->{total};
+
+	my $point;
+	for my $p (@{ $info->{points} || [] }) {
+		last if $p->[0] > $target;
+		$point = $p;
+	}
+
+	return unless $point;
+
+	return {
+		sourceStreamOffset => $info->{audioOffset} + $point->[1],
+		timeOffset         => $point->[0] / $info->{rate},
+	};
+}
+
+# CRC-8 of a FLAC frame header (polynomial 0x07)
+my @CRC8 = map {
+	my $c = $_;
+	$c = ($c & 0x80) ? (($c << 1) ^ 0x07) & 0xff : ($c << 1) & 0xff for 1..8;
+	$c;
+} 0..255;
+
+sub _crc8 {
+	my $crc = 0;
+	$crc = $CRC8[$crc ^ $_] for unpack('C*', $_[0]);
+	return $crc;
+}
+
+my @FLAC_RATES = (0, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000);
+my @FLAC_BITS  = (0, 8, 12, 0, 16, 20, 24, 32);
+
+# The frame header at $pos of $$buf: { sample, block, length }, 0 if it is not a frame header of this stream, undef
+# if more bytes are needed to tell.
+sub _flacFrameAt {
+	my ($info, $buf, $pos) = @_;
+
+	return if $pos + 16 > length $$buf;
+
+	my @b = unpack('C16', substr($$buf, $pos, 16));
+	return 0 unless $b[0] == 0xff && ($b[1] & 0xfe) == 0xf8;
+
+	my ($blockCode, $rateCode, $chanCode, $bitsCode) = ($b[2] >> 4, $b[2] & 0x0f, $b[3] >> 4, ($b[3] >> 1) & 0x07);
+	return 0 if !$blockCode || $rateCode == 15 || $chanCode > 10 || $bitsCode == 3 || $bitsCode == 7 || ($b[3] & 1);
+	return 0 if $rateCode && $rateCode < 12 && $FLAC_RATES[$rateCode] != $info->{rate};
+	return 0 if $bitsCode && $FLAC_BITS[$bitsCode] != $info->{bps};
+
+	# frame (fixed block size) or sample (variable block size) number, coded like UTF-8 in 1 to 7 bytes
+	my $at = 4;
+	my $first = $b[$at++];
+	my ($number, $extra);
+	if    ($first < 0x80) { ($number, $extra) = ($first, 0) }
+	elsif ($first < 0xc0) { return 0 }
+	elsif ($first < 0xe0) { ($number, $extra) = ($first & 0x1f, 1) }
+	elsif ($first < 0xf0) { ($number, $extra) = ($first & 0x0f, 2) }
+	elsif ($first < 0xf8) { ($number, $extra) = ($first & 0x07, 3) }
+	elsif ($first < 0xfc) { ($number, $extra) = ($first & 0x03, 4) }
+	elsif ($first < 0xfe) { ($number, $extra) = ($first & 0x01, 5) }
+	elsif ($first == 0xfe) { ($number, $extra) = (0, 6) }
+	else  { return 0 }
+	for (1..$extra) {
+		my $c = $b[$at++];
+		return 0 unless ($c & 0xc0) == 0x80;
+		$number = $number * 64 + ($c & 0x3f);
+	}
+
+	my $block;
+	if    ($blockCode == 1) { $block = 192 }
+	elsif ($blockCode <= 5) { $block = 576 << ($blockCode - 2) }
+	elsif ($blockCode == 6) { $block = $b[$at++] + 1 }
+	elsif ($blockCode == 7) { $block = $b[$at] * 256 + $b[$at + 1] + 1; $at += 2 }
+	else                    { $block = 256 << ($blockCode - 8) }
+
+	if    ($rateCode == 12) { $at += 1 }
+	elsif ($rateCode == 13 || $rateCode == 14) { $at += 2 }
+
+	return 0 if $at >= 16 || _crc8(substr($$buf, $pos, $at)) != $b[$at];
+
+	my $fixedBlock = $info->{maxBlock} || $block;
+	my $sample = ($b[1] & 1) ? $number : $number * $fixedBlock;
+
+	return { sample => $sample, block => $block, length => $at + 1 };
+}
+
+
+# Drop whole frames from the start of the proxied stream up to the one holding the sample asked for. Returns the
+# first sample kept once found (the bytes before it are gone from $$buf), undef while still looking.
+sub _flacSkip {
+	my ($state, $buf) = @_;
+
+	my $info = $state->{info};
+	my $pos = 0;
+
+	while (1) {
+		$pos = index($$buf, "\xff", $pos);
+		last if $pos < 0;
+
+		my $frame = _flacFrameAt($info, $buf, $pos);
+		last unless defined $frame;
+
+		# a frame of the stream: the first one (the stream starts on a frame) or exactly the one after the last
+		if ($frame && (!defined $state->{next} || $frame->{sample} == $state->{next})) {
+			if ($frame->{sample} + $frame->{block} > $state->{target}) {
+				substr($$buf, 0, $pos, '');
+				return $frame->{sample};
+			}
+			$state->{next} = $frame->{sample} + $frame->{block};
+			$state->{since} = 0;
+			$pos += $frame->{length};
+			next;
+		}
+
+		$pos++;
+	}
+
+	# keep only what may still be the start of a frame header
+	if (length $$buf > 15) {
+		$state->{since} += length($$buf) - 15;
+		substr($$buf, 0, length($$buf) - 15, '');
+	}
+
+	# no frame follows the last one for 1 MiB: that one was not a frame, start again from the next frame found
+	if ($state->{since} > 1 << 20) {
+		delete $state->{next};
+		$state->{since} = 0;
+	}
+
+	return;
+}
+
+our $SKIP_BYTES   = 8 << 20;
+our $SKIP_SECONDS = 0.2;
+
+sub sysread {
+	my $self = $_[0];
+	my $chunkSize = $_[2];
+
+	# for https the status line and headers are read through here too: only look for frames in the body
+	return $self->SUPER::sysread($_[1], $chunkSize) unless ${*$self}{_flacBody};
+
+	# what was found while skipping and did not fit the last read
+	if (defined ${*$self}{_flacOut}) {
+		$_[1] = substr(${*$self}{_flacOut}, 0, $chunkSize, '');
+		delete ${*$self}{_flacOut} unless length ${*$self}{_flacOut};
+		return length $_[1];
+	}
+
+	unless (exists ${*$self}{_flacSkip}) {
+		my $song = ${*$self}{song};
+		my $seekdata = $song && $song->seekdata;
+		my $info = $song && $song->pluginData('flacSeek');
+		${*$self}{_flacSkip} = $seekdata && defined $seekdata->{flacTarget} && $info && $info->{streaminfo}
+			? { info => $info, target => $seekdata->{flacTarget}, buf => '', drop => ${*$self}{_flacDrop} || 0 }
+			: undef;
+	}
+
+	my $state = ${*$self}{_flacSkip};
+	return $self->SUPER::sysread($_[1], $chunkSize) unless $state;
+
+	# Read all the server has sent in one go: after an EINTR Lyrion only comes back 0.4 s later for 32 kB, too slow to
+	# skip to the frame. Stop when nothing more is there, or after $SKIP_BYTES or $SKIP_SECONDS.
+	my ($sample, $got) = (undef, 0);
+	my $started = Time::HiRes::time();
+	while (1) {
+		my $read = $self->SUPER::sysread(my $data, $chunkSize > 65536 ? $chunkSize : 65536);
+		if (!defined $read) {
+			my $err = $!;
+			$_[1] = '';
+			# nothing more for now: come back later (an error of the connection stays an error)
+			$! = ($err == EWOULDBLOCK || $err == EINTR) ? EINTR : $err;
+			return undef;
+		}
+		if (!$read) {
+			# the end of the stream came before the frame: nothing to play
+			$log->warn("FLAC seek: stream ended before sample $state->{target}");
+			${*$self}{_flacSkip} = undef;
+			$_[1] = '';
+			return 0;
+		}
+		$got += $read;
+
+		# the server sent more than the range asked for (see parseHeaders): drop the bytes before the seek point
+		if ($state->{drop}) {
+			my $n = $state->{drop} < length $data ? $state->{drop} : length $data;
+			substr($data, 0, $n, '');
+			$state->{drop} -= $n;
+		}
+
+		if (length $data) {
+			$state->{buf} .= $data;
+			$sample = _flacSkip($state, \$state->{buf});
+			last if defined $sample;
+		}
+
+		if ($got >= $SKIP_BYTES || Time::HiRes::time() - $started >= $SKIP_SECONDS) {
+			$_[1] = '';
+			$! = EINTR;
+			return undef;
+		}
+	}
+
+	my $out = $state->{buf};
+	${*$self}{_flacSkip} = undef;
+
+	my $info = $state->{info};
+	my $time = $sample / $info->{rate};
+	my $song = ${*$self}{song};
+	my $client = ${*$self}{client};
+
+	main::INFOLOG && $log->is_info && $log->info(sprintf("FLAC seek: asked %.3f s, audio from %.3f s", $state->{target} / $info->{rate}, $time));
+
+	# the time Lyrion shows is where the audio really starts
+	$song->seekdata->{timeOffset} = $time if $song->seekdata;
+	$song->startOffset($time);
+	$client->master->remoteStreamStartTime(Time::HiRes::time() - $time) if $client;
+
+	$_[1] = substr($out, 0, $chunkSize, '');
+	${*$self}{_flacOut} = $out if length $out;
+	return length $_[1];
 }
 
 sub scanUrl {
@@ -232,6 +524,21 @@ sub parseHeaders {
 	my ( $self, @headers ) = @_;
 
 	__PACKAGE__->parseDirectHeaders( $self->client, $self->url, @headers );
+
+	# what comes next is the body, where sysread may look for FLAC frames
+	${*$self}{_flacBody} = 1;
+
+	# a server ignoring the range of a seek sends the bytes before it too: sysread drops them
+	my $song = ${*$self}{song};
+	my $seekdata = $song && $song->seekdata;
+	if ($seekdata && defined $seekdata->{flacTarget} && (my $asked = $seekdata->{sourceStreamOffset})) {
+		my ($first) = map { /^Content-Range:\s*bytes\s*(\d+)-/i ? $1 : () } @headers;
+		$first //= 0;
+		if ($first < $asked) {
+			${*$self}{_flacDrop} = $asked - $first;
+			$log->warn("FLAC seek: range from byte $asked asked, the server sends from byte $first");
+		}
+	}
 
 	return $self->SUPER::parseHeaders( @headers );
 }
@@ -446,6 +753,7 @@ sub getNextTrack {
 	# Get next track
 	my ($id, $format) = $class->crackUrl($url);
 	$song->pluginData(fallbackMp3 => 0);
+	$song->pluginData(flacSeek => undef);
 
 	$class->_getStream($song, $id, $format, undef, $successCb, $errorCb);
 }
@@ -523,6 +831,7 @@ sub _readFlacHeader {
 	my $http = Slim::Networking::Async::HTTP->new;
 	my $done = 0;
 	my $bytes = 0;
+	my $head = '';
 	my $deadline;
 
 	my $finish = sub {
@@ -542,6 +851,8 @@ sub _readFlacHeader {
 			$failCb->($error);
 		}
 		else {
+			# the seek table, for getSeekData
+			$song->pluginData(flacSeek => _flacSeekInfo($head));
 			$successCb->();
 		}
 	};
@@ -556,6 +867,7 @@ sub _readFlacHeader {
 			my ($self, $dataref, @pt) = @_;
 			return 0 if $done;
 			$bytes += length($$dataref // '');
+			$head .= $$dataref if defined $$dataref && length $head < 65536;
 			return Slim::Utils::Scanner::Remote::parseFlacHeader($self, $dataref, @pt);
 		},
 		# the body ended (server closed, or no more data for a while) before the header could be read
